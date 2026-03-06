@@ -4,3 +4,9 @@ __pycache__/
 commit_msg.txt
 watch/
 processed_hashes.json
+
+# BiRefNet model weights (do not push)
+BiRefNet/*.safetensors
+BiRefNet/*.bin
+BiRefNet/*.pt
+BiRefNet/*.pth
