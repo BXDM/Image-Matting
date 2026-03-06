@@ -3,6 +3,8 @@ import time
 import json
 import hashlib
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +22,7 @@ HASHES_FILE  = "./processed_hashes.json"
 SUPPORTED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 STABILITY_INTERVAL = 0.5          # seconds between size checks
 STABILITY_RETRIES  = 4            # how many consecutive stable checks required
+MAX_WORKERS = 4                   # concurrent processing threads
 # ──────────────────────────────────────────────────────────────────────────────
 
 logging.basicConfig(
@@ -30,7 +33,7 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
-# ─── Hash helpers ─────────────────────────────────────────────────────────────
+# ─── Hash state (only for files present in dir; when _nobg deleted, remove hash) ─
 
 def md5_of_file(path: str) -> str:
     h = hashlib.md5()
@@ -40,17 +43,41 @@ def md5_of_file(path: str) -> str:
     return h.hexdigest()
 
 
-def load_hashes(path: str) -> set:
+def load_state(path: str, watch_folder: str):
+    """Load hashes and output_to_hash; sync: drop entries whose output file no longer exists."""
+    hashes = set()
+    output_to_hash = {}
     if os.path.exists(path):
-        with open(path, "r") as f:
-            data = json.load(f)
-        return set(data)
-    return set()
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                hashes = set(data.get("hashes", []))
+                output_to_hash = dict(data.get("output_to_hash", {}))
+            else:
+                hashes = set(data) if isinstance(data, list) else set()
+                output_to_hash = {}
+        except (json.JSONDecodeError, TypeError):
+            pass
+    # Sync: remove hashes for which the _nobg file no longer exists
+    folder = Path(watch_folder)
+    synced = False
+    for stem in list(output_to_hash):
+        if not (folder / f"{stem}.png").exists():
+            h = output_to_hash.pop(stem)
+            hashes.discard(h)
+            synced = True
+    if synced:
+        try:
+            save_state(path, hashes, output_to_hash)
+        except OSError:
+            pass
+    return hashes, output_to_hash
 
 
-def save_hashes(path: str, hashes: set):
-    with open(path, "w") as f:
-        json.dump(list(hashes), f, indent=2)
+def save_state(path: str, hashes: set, output_to_hash: dict):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"hashes": list(hashes), "output_to_hash": output_to_hash}, f, indent=2, ensure_ascii=False)
 
 
 # ─── File stability check ──────────────────────────────────────────────────────
@@ -140,10 +167,9 @@ def output_path_for(input_path: str) -> str:
     return str(p.parent / (p.stem + "_nobg.png"))
 
 
-def process_file(filepath: str, model, device, hashes: set):
+def process_file(filepath: str, model, device, hashes: set, output_to_hash: dict, state_lock: threading.Lock):
     filepath = os.path.abspath(filepath)
 
-    # Skip _nobg outputs
     if is_nobg_file(filepath):
         return
 
@@ -151,21 +177,20 @@ def process_file(filepath: str, model, device, hashes: set):
     if ext not in SUPPORTED_EXT:
         return
 
-    # Wait for the file to finish writing
     if not wait_until_stable(filepath):
         log.warning(f"File disappeared before processing: {filepath}")
         return
 
-    # Hash-based dedup
     try:
         file_hash = md5_of_file(filepath)
     except OSError:
         log.warning(f"Cannot read file: {filepath}")
         return
 
-    if file_hash in hashes:
-        log.info(f"Skipping (already processed): {os.path.basename(filepath)}")
-        return
+    with state_lock:
+        if file_hash in hashes:
+            log.info(f"Skipping (already processed): {os.path.basename(filepath)}")
+            return
 
     out_path = output_path_for(filepath)
     log.info(f"Processing: {os.path.basename(filepath)} ...")
@@ -181,44 +206,80 @@ def process_file(filepath: str, model, device, hashes: set):
     elapsed = time.time() - t0
     log.info(f"Saved: {os.path.basename(out_path)}  ({elapsed:.2f}s)")
 
-    # Record source hash so same file re-added later is skipped; then delete original, keep only result
-    hashes.add(file_hash)
+    output_stem = Path(out_path).stem  # e.g. "a_nobg"
+    with state_lock:
+        hashes.add(file_hash)
+        output_to_hash[output_stem] = file_hash
+        try:
+            save_state(HASHES_FILE, hashes, output_to_hash)
+        except OSError as e:
+            log.warning(f"Could not save state: {e}")
     try:
-        save_hashes(HASHES_FILE, hashes)
         if os.path.isfile(filepath):
             os.remove(filepath)
             log.info(f"Removed original: {os.path.basename(filepath)}")
     except OSError as e:
-        log.warning(f"Could not save hashes or remove original: {e}")
+        log.warning(f"Could not remove original: {e}")
 
 
 # ─── Watchdog handler ─────────────────────────────────────────────────────────
 
 class ImageHandler(FileSystemEventHandler):
-    def __init__(self, model, device, hashes):
+    def __init__(self, model, device, hashes, output_to_hash, state_lock, executor):
         super().__init__()
-        self.model  = model
+        self.model = model
         self.device = device
         self.hashes = hashes
+        self.output_to_hash = output_to_hash
+        self.state_lock = state_lock
+        self.executor = executor
+
+    def _submit(self, filepath: str):
+        self.executor.submit(
+            process_file,
+            filepath, self.model, self.device,
+            self.hashes, self.output_to_hash, self.state_lock,
+        )
 
     def on_created(self, event):
         if not event.is_directory:
-            process_file(event.src_path, self.model, self.device, self.hashes)
+            self._submit(event.src_path)
 
     def on_moved(self, event):
-        # Handles cases where editors write to a temp file then rename it
         if not event.is_directory:
-            process_file(event.dest_path, self.model, self.device, self.hashes)
+            self._submit(event.dest_path)
+
+    def on_deleted(self, event):
+        """When a _nobg output is deleted, remove its source hash so the same image can be processed again."""
+        if event.is_directory:
+            return
+        p = Path(event.src_path)
+        if p.suffix.lower() != ".png" or not p.stem.endswith("_nobg"):
+            return
+        stem = p.stem  # e.g. "a_nobg"
+        with self.state_lock:
+            if stem in self.output_to_hash:
+                h = self.output_to_hash.pop(stem)
+                self.hashes.discard(h)
+                try:
+                    save_state(HASHES_FILE, self.hashes, self.output_to_hash)
+                    log.info(f"Output removed, cleared hash for: {p.name}")
+                except OSError as e:
+                    log.warning(f"Could not save state: {e}")
 
 
 # ─── Startup scan ─────────────────────────────────────────────────────────────
 
-def scan_existing(folder: str, model, device, hashes: set):
-    """Right after model loads: process any source images not yet in hashes, then delete originals."""
+def scan_existing(folder: str, model, device, hashes, output_to_hash, state_lock, executor):
+    """Right after model loads: submit all source images to thread pool for processing."""
     log.info("Scanning for unprocessed images ...")
     for fpath in sorted(Path(folder).iterdir()):
         if fpath.is_file():
-            process_file(str(fpath), model, device, hashes)
+            executor.submit(
+                process_file,
+                str(fpath), model, device,
+                hashes, output_to_hash, state_lock,
+            )
 
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
@@ -226,19 +287,21 @@ def scan_existing(folder: str, model, device, hashes: set):
 def main():
     os.makedirs(WATCH_FOLDER, exist_ok=True)
 
-    hashes = load_hashes(HASHES_FILE)
-    log.info(f"Loaded {len(hashes)} known hashes from {HASHES_FILE}")
+    hashes, output_to_hash = load_state(HASHES_FILE, WATCH_FOLDER)
+    log.info(f"Loaded {len(hashes)} hashes from {HASHES_FILE} (synced with existing files)")
 
     model, device = load_model()
+    state_lock = threading.Lock()
+    executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
 
-    # First thing after model load: process any existing images not in hashes, then delete originals
-    scan_existing(WATCH_FOLDER, model, device, hashes)
+    # First thing after model load: submit existing images for concurrent processing
+    scan_existing(WATCH_FOLDER, model, device, hashes, output_to_hash, state_lock, executor)
 
-    handler  = ImageHandler(model, device, hashes)
+    handler = ImageHandler(model, device, hashes, output_to_hash, state_lock, executor)
     observer = Observer()
     observer.schedule(handler, path=WATCH_FOLDER, recursive=False)
     observer.start()
-    log.info(f"Watching folder: {os.path.abspath(WATCH_FOLDER)}")
+    log.info(f"Watching folder: {os.path.abspath(WATCH_FOLDER)} (max_workers={MAX_WORKERS})")
     log.info("Press Ctrl+C to stop.")
 
     try:
@@ -248,6 +311,7 @@ def main():
         log.info("Stopping watcher ...")
         observer.stop()
     observer.join()
+    executor.shutdown(wait=True)
     log.info("Done.")
 
 
