@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+commit_msg.txt
+watch/
+processed_hashes.json

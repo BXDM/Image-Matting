@@ -1,0 +1,17 @@
+# Watcher + BiRefNet deps, no version pins
+torch
+torchvision
+numpy
+Pillow
+opencv-python
+timm
+scipy
+scikit-image
+kornia
+einops
+tqdm
+prettytable
+transformers
+huggingface-hub
+accelerate
+watchdog
